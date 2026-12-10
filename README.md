@@ -24,11 +24,9 @@ version: '3.4'
 
 services:
   virus-scanner:
-    image: redpencilio/virus-scanner-service:0.1.0
+    image: redpencil/virus-scanner-service:0.1.0
     links:
       - database:database
-    environment:
-      VIRUS_SCANNER_CLAMD_USER: "clamav" # See README before changing to "root".
     volumes:
       - ./data/files:/share
       - type: volume
@@ -39,18 +37,14 @@ volumes:
   virus-scanner-signatures:
 ```
 
-> Note on `VIRUS_SCANNER_CLAMD_USER` (default: `"clamav"`): The ClamAV
-> authors do not recommend running `clamd` as `root` for safety reasons
-> because ClamAV scans untrusted files that may be malware.
+> Note on file access: The service reads the files itself and streams
+> their content to `clamd`. `clamd` therefore does not need read access
+> to the files and can keep running as the unprivileged user `clamav`
+> (the ClamAV authors do not recommend running `clamd` as `root`), even
+> though [file-service](https://github.com/mu-semtech/file-service)
+> saves its files with access permission for `root` only.
 >
-> However, [file-service](https://github.com/mu-semtech/file-service)
-> currently saves its files with access permission for `root` only,
-> which makes them inaccessible for ClamAV running as `clamav`.
->
-> Consider the security implications for your situation before letting
-> `clamd` run as `root` by setting:
->
->       VIRUS_SCANNER_CLAMD_USER: "root"
+> The volume can be mounted read-only (`./data/files:/share:ro`).
 
 
 Add rules to `dispatcher.ex` to dispatch requests to this service. E.g.
@@ -132,7 +126,8 @@ If you use the Lisp configuration format add the following to your
   :class (s-prefix "stix:MalwareAnalysis")
   :properties `((:analysis-started :datetime ,(s-prefix "stix:analysis_started"))
                 (:analysis-ended :datetime ,(s-prefix "stix:analysis_ended"))
-                (:result :string ,(s-prefix "stix:result")))
+                (:result :string ,(s-prefix "stix:result"))
+                (:result-name :string ,(s-prefix "stix:result_name")))
   :has-one `((file :via ,(s-prefix "stix:sample_ref")
                    :as "sample-ref"))
   :resource-base (s-url "http://data.gift/virus-scanner/analysis/id/")
@@ -198,6 +193,98 @@ curl -i -X POST -H "Content-Type: application/json" -d '{"file":"http://mu.semte
 The virus-scanner-service will scan the file and add the new results to
 the database. Earlier results for the same file are left untouched.
 
+### How to scan other types of files
+
+By default, resources of type `nfo:FileDataObject` are scanned. If your
+stack also stores files as resources of another type (with the same
+logical/physical file model as file-service, linked by
+`nie:dataSource`), list all types in `VIRUS_SCANNER_FILE_TYPES`:
+
+```yaml
+    environment:
+      VIRUS_SCANNER_FILE_TYPES: "http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#FileDataObject,http://example.org/DraftFile"
+```
+
+The delta-notifier rule from [Getting started](#getting-started) matches
+on `nie:dataSource` and therefore does not need to change.
+
+### How to act on detected malware
+
+This service only stores the result of a scan. It does not notify
+anyone and does not touch the file. To act on malicious files (e.g.
+send a notification, or move the file out of circulation), let
+delta-notifier inform a service of yours when a malware-analysis with
+result `malicious` is stored:
+
+```javascript
+  {
+    match: {
+      predicate: {
+        type: 'uri',
+        value: 'http://docs.oasis-open.org/cti/ns/stix#result',
+      },
+      object: {
+        value: 'malicious',
+      },
+    },
+    callback: {
+      url: 'http://your-service/delta',
+      method: 'POST',
+    },
+    options: {
+      resourceFormat: 'v0.0.1',
+      gracePeriod: 1000,
+    },
+  },
+```
+
+The delta contains the complete malware-analysis, including the file
+(`stix:sample_ref`).
+
+### How to scan files that have not been scanned yet
+
+Files that were uploaded before this service was added, or while it was
+not running, have no malware-analysis. To scan those, request it:
+
+```bash
+docker-compose exec virus-scanner curl -X POST http://localhost/scan-unscanned
+```
+
+Use `VIRUS_SCANNER_SCAN_UNSCANNED_GRAPHS` to limit this to files in
+specific graphs.
+
+Use `VIRUS_SCANNER_SCAN_UNSCANNED_SINCE` to limit this to files created
+at or after a date, e.g. the date this service was added. That way the
+files that already existed before are not all scanned:
+
+```yaml
+    environment:
+      VIRUS_SCANNER_SCAN_UNSCANNED_SINCE: "14-04-2026"
+```
+
+The date of a file is its `dct:created`. Files without a `dct:created`
+are left out when a date is set. To scan older files once, pass another
+date with the request:
+
+```bash
+docker-compose exec virus-scanner curl -X POST "http://localhost/scan-unscanned?since=01-01-2025"
+```
+
+### How to scan large files
+
+`clamd` does not scan files larger than its limits (25 MB per file by
+default). Such files get result `unknown`. To raise the limits:
+
+```yaml
+    environment:
+      VIRUS_SCANNER_MAX_FILE_SIZE: "200M"
+      VIRUS_SCANNER_MAX_SCAN_SIZE: "400M"
+```
+
+`VIRUS_SCANNER_MAX_SCAN_SIZE` limits the amount of data scanned per
+file, including the content of archives and documents it contains. It
+should be at least `VIRUS_SCANNER_MAX_FILE_SIZE`.
+
 ### How to check if a file is clean
 
 To check if a file is clean, create a query that sorts the
@@ -239,12 +326,7 @@ https://github.com/oasis-open/tac-ontology/
 | analysis-ended    | `stix:analysis_ended`   | `xsd:dateTime`       | Datetime of scan end                                              |
 | result            | `stix:result`           | `xsd:string`         | The result: `malicious`, `suspicious`, `benign` or `unknown`      |
 | sample-ref        | `stix:sample_ref`       | `nfo:FileDataObject` | The file that was scanned                                         |
-|**TODO**result-name| `stix:result_name`      | `xsd:string`         | Details of the result, e.g. names of detected malware             |
-
-**TODO**: We could add `result-name`, but clamscan returns an array of
-strings, because more than 1 malware may be found in a file. We could
-write a JSON-string of that array to `result-name`, if that is not a
-problem.
+| result-name       | `stix:result_name`      | `xsd:string`         | Names of detected malware as a JSON array. Only if `malicious`    |
 
 ### Configuration
 
@@ -256,9 +338,26 @@ The following enviroment variables can be configured:
   received from the delta-notifier to the console.
 * `LOG_INCOMING_SCAN_REQUESTS (default: "false")`: Log the requests
   received by endpoint `/scan`.
+* `VIRUS_SCANNER_FILE_TYPES (default:
+  "http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#FileDataObject")`:
+  Comma-separated list of the resource types (class IRIs) that are
+  files to be scanned.
+* `VIRUS_SCANNER_SCAN_UNSCANNED_GRAPHS (default: all graphs)`:
+  Comma-separated list of graph IRIs to look for files without a
+  malware-analysis in.
+* `VIRUS_SCANNER_SCAN_UNSCANNED_SINCE (default: not set, files of any
+  age)`: Only look for files without a malware-analysis that were
+  created (`dct:created`) on or after this date, written as
+  day-month-year, e.g. `"14-04-2026"`. The service does not start if
+  the value is written differently.
+* `VIRUS_SCANNER_MAX_FILE_SIZE (default: ClamAV default, 25M)`: Largest
+  file `clamd` will scan, e.g. `"200M"`.
+* `VIRUS_SCANNER_MAX_SCAN_SIZE (default: ClamAV default, 100M)`: Largest
+  amount of data `clamd` will scan per file.
+* `VIRUS_SCANNER_CLAMD_TIMEOUT (default: "180000")`: Time in ms to wait
+  for `clamd` while connecting and scanning.
 * `VIRUS_SCANNER_CLAMD_USER (default: "clamav")`: User to run the
-  ClamAV daemon `clamd` as. See note on running `clamd` as `root` in
-  the Getting started-section above.
+  ClamAV daemon `clamd` as.
 * The environment variables recognized by
   [mu-javascript-template](https://github.com/mu-semtech/mu-javascript-template/blob/v1.7.0/README.md#environment-variables).
 
@@ -266,7 +365,8 @@ The following enviroment variables can be configured:
 
 Notes:
 - In various error cases (e.g. no physical file IRI found, file not
-  found on disk, errors from clamscan), virus-scanner will create a
+  found on disk, file exceeds the scan limits, errors from clamscan),
+  virus-scanner will create a
   malware-analysis resource for the requested file IRI with `result`
   `unknown`. Error details are logged. Those are not uncaught errors
   that would lead to a 500 Server Error response.
@@ -282,7 +382,8 @@ Accepts requests like those created by
 
 ##### Response
 ###### 202 Accepted
-Delta contains logical file IRI insertions that will be scanned.
+Delta contains insertions of logical file IRIs with one of the
+configured file types. Those files will be scanned.
 
 The results will be logged and stored in the database.
 
@@ -293,8 +394,8 @@ Delta contains no logical file IRI insertions. No results are stored.
 Uncaught error.
 
 #### POST /scan
-Scan a file. Accepts a `multipart/form-data` with a `file` parameter
-containing a logical file IRI.
+Scan a file. Accepts a JSON body (`Content-Type: application/json`)
+with a `file` property containing a logical file IRI.
 
 ##### Response
 ###### 201 Created
@@ -316,8 +417,12 @@ The newly created malware-analysis in the response body:
 }
 ```
 
-In case `result` is `unknown` or `malicious`, further details can be
-found in the virus-scanner log.
+In case `result` is `malicious`, `result-name` contains the names of
+the detected malware. In case `result` is `unknown` or `malicious`,
+further details can be found in the virus-scanner log.
+
+If the file is not of one of the configured file types, the
+malware-analysis is returned but not stored.
 
 ###### 400 Bad Request
 `file` not a non-empty String
@@ -327,6 +432,25 @@ found in the virus-scanner log.
 
 ###### 500 Server error
 Uncaught error.
+
+#### POST /scan-unscanned
+Scan all files that do not have a malware-analysis yet.
+
+Accepts an optional query parameter `since` with a date written as
+day-month-year, e.g. `14-04-2026`. Only files created (`dct:created`)
+on or after it are scanned. Without the parameter, `VIRUS_SCANNER_SCAN_UNSCANNED_SINCE` is
+used.
+
+##### Response
+###### 202 Accepted
+The scan was started. The results will be logged and stored in the
+database.
+
+###### 400 Bad Request
+`since` is not written as DD-MM-YYYY.
+
+###### 409 Conflict
+Such a scan is already running.
 
 ## Development
 
