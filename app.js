@@ -1,20 +1,30 @@
 import { NamedNode, triple } from 'rdflib';
 import bodyParser from 'body-parser';
-import { LOG_INCOMING_DELTA, LOG_INCOMING_SCAN_REQUESTS } from './config';
 import {
-  app,
-  errorHandler,
-  sparqlEscapeDateTime,
-  sparqlEscapeString,
-  sparqlEscapeUri,
-  uuid,
-} from 'mu';
-import { querySudo as query, updateSudo as update } from '@lblod/mu-auth-sudo';
+  CLAMD_TIMEOUT,
+  FILE_TYPES,
+  LOG_INCOMING_DELTA,
+  LOG_INCOMING_SCAN_REQUESTS,
+  SCAN_UNSCANNED_SINCE,
+} from './config';
+import { app, errorHandler } from 'mu';
 import { Delta } from './lib/delta';
-import { existsSync } from 'node:fs';
+import {
+  getPhysicalFileIRI,
+  getUnscannedFileIRIs,
+  storeMalwareAnalysis,
+} from './lib/queries';
+import { parseDate } from './lib/utils';
+import { createReadStream, existsSync } from 'node:fs';
 import NodeClam from 'clamscan';
 
 const STIX_MALWARE_RESULT_OV = ['benign', 'suspicious', 'malicious', 'unknown'];
+
+// Prefix of the virus names clamd reports when a file exceeds one of its scan
+// limits (AlertExceedsMax). Such a file is not known to be malicious.
+const CLAMAV_LIMITS_EXCEEDED_PREFIX = 'Heuristics.Limits.Exceeded';
+
+let isScanningUnscannedFiles = false;
 
 app.use(bodyParser.json({ limit: '50mb' }));
 
@@ -40,17 +50,17 @@ app.post(
         return res.status(204).send();
       }
 
-      const filesInDelta = delta
-        .getInsertsFor(
-          triple(
-            undefined,
-            new NamedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'),
-            new NamedNode(
-              'http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#FileDataObject',
+      const filesInDelta = FILE_TYPES.flatMap((fileType) =>
+        delta
+          .getInsertsFor(
+            triple(
+              undefined,
+              new NamedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'),
+              new NamedNode(fileType),
             ),
-          ),
-        )
-        .map((insert) => insert.subject.value);
+          )
+          .map((insert) => insert.subject.value),
+      );
 
       const logicalFilesInDelta = filesInDelta.filter(
         (fileIRI) => !fileIRI.startsWith('share://'),
@@ -58,7 +68,7 @@ app.post(
 
       if (!logicalFilesInDelta.length) {
         console.log(
-          'No FileDataObject inserts for logical files. Nothing should happen.',
+          'No inserts for logical files. Nothing should happen.',
         );
         return res.status(204).send();
       }
@@ -72,65 +82,10 @@ app.post(
       const fileResults = [];
 
       for (const file of filesToScan) {
-        const scanFileResult = await scanFile(file);
-
-        const storeResult = await storeMalwareAnalysis(
-          file,
-          scanFileResult.stixMalwareAnalysis,
-        );
-
-        fileResults.push({
-          file,
-          ...scanFileResult,
-          ...storeResult,
-        });
+        fileResults.push(await scanAndStoreFile(file));
       }
 
-      console.log('Finished scanning files.');
-      console.log('\nDetailed results per file:');
-      console.dir(fileResults, { depth: null });
-
-      console.log('\nFiles per STIX Malware Analysis result:');
-      const resultValues = [
-        ...new Set([
-          ...STIX_MALWARE_RESULT_OV,
-          ...fileResults
-            .map((fileResult) => fileResult.stixMalwareAnalysis.result)
-            .sort(),
-        ]),
-      ];
-      resultValues.map((resultValue) => {
-        console.log('- ' + resultValue + ' :');
-        console.log(
-          fileResults
-            .filter(
-              (fileResult) =>
-                fileResult.stixMalwareAnalysis.result === resultValue,
-            )
-            .map((fileResult) => fileResult.file),
-        );
-      });
-
-      // TODO: Let storeMalwareAnalysis() run a SELECT query after the insert
-      //       to check in which (if any) graphs the resource was inserted?
-      //       Would be more reliable and easier to parse.
-      const filesNoDatabaseUpdate = fileResults.filter(
-        (fileResult) =>
-          !(
-            fileResult.databaseResponse?.results?.bindings[0]?.['callret-0']
-              ?.value &&
-            fileResult.databaseResponse?.results?.bindings[0]?.[
-              'callret-0'
-            ]?.value.match(' -- done')
-          ),
-      );
-      if (filesNoDatabaseUpdate.length) {
-        console.log(
-          '\nFiles for which the database response indicates that the ' +
-            'malware analysis resource object was not added to any graph:',
-        );
-        console.dir(filesNoDatabaseUpdate, { depth: null });
-      }
+      logFileResults(fileResults);
     } catch (e) {
       console.log(e);
       res.status(500).send('Uncaught error in /delta: ' + e);
@@ -197,23 +152,11 @@ app.post(
 
       // TODO: Check for existence of `<logicalFileIRI> a nfo:FileDataObject`?
 
-      const scanFileResult = await scanFile(logicalFileIRI);
+      const fileResult = await scanAndStoreFile(logicalFileIRI);
 
-      const storeResult = await storeMalwareAnalysis(
-        logicalFileIRI,
-        scanFileResult.stixMalwareAnalysis,
-      );
+      console.dir(fileResult, { depth: null });
 
-      console.dir(
-        {
-          file: logicalFileIRI,
-          ...scanFileResult,
-          ...storeResult,
-        },
-        { depth: null },
-      );
-
-      res.status(201).send(storeResult.resourceObject);
+      res.status(201).send(fileResult.resourceObject);
     } catch (e) {
       console.log(e);
       res.status(500).send('Uncaught error in /scan: ' + e);
@@ -222,7 +165,140 @@ app.post(
   },
 );
 
+/**
+ * Scans all files that do not have a malware analysis yet, e.g. files that
+ * were uploaded before this service was added or while it was not running.
+ *
+ * Query parameter `since` (optional): only scan files created at or after
+ * this date (e.g. 14-04-2026). Defaults to VIRUS_SCANNER_SCAN_UNSCANNED_SINCE.
+ *
+ * @return [202] if the scan was started. Results are logged and stored.
+ * @return [400] if `since` is not written as DD-MM-YYYY.
+ * @return [409] if such a scan is already running.
+ */
+app.post('/scan-unscanned', function (req, res) {
+  let since = SCAN_UNSCANNED_SINCE;
+  if (req.query.since) {
+    try {
+      since = parseDate(String(req.query.since));
+    } catch (e) {
+      return res.status(400).send(`\`since\`: ${e.message}`);
+    }
+  }
+  if (isScanningUnscannedFiles) {
+    return res.status(409).send('Already scanning unscanned files');
+  }
+  res.status(202).send();
+  scanUnscannedFiles(since).catch((e) => {
+    console.log('Error while scanning unscanned files:');
+    console.log(e);
+  });
+});
+
 app.use(errorHandler);
+
+/**
+ * Scans a file and stores the result of the scan in the database.
+ *
+ * @async
+ * @function
+ * @param {String} logicalFileIRI - IRI of the logical/virtual file to scan.
+ * @returns {Object} The properties returned by scanFile() and
+ *          storeMalwareAnalysis(), plus:
+ *          .file - The requested file IRI.
+ */
+async function scanAndStoreFile(logicalFileIRI) {
+  const scanFileResult = await scanFile(logicalFileIRI);
+
+  const storeResult = await storeMalwareAnalysis(
+    logicalFileIRI,
+    scanFileResult.stixMalwareAnalysis,
+  );
+
+  return {
+    file: logicalFileIRI,
+    ...scanFileResult,
+    ...storeResult,
+  };
+}
+
+/**
+ * Logs the results of a batch of scanned files.
+ *
+ * @param {Array} fileResults - Results of scanAndStoreFile().
+ */
+function logFileResults(fileResults) {
+  console.log('Finished scanning files.');
+  console.log('\nDetailed results per file:');
+  console.dir(fileResults, { depth: null });
+
+  console.log('\nFiles per STIX Malware Analysis result:');
+  const resultValues = [
+    ...new Set([
+      ...STIX_MALWARE_RESULT_OV,
+      ...fileResults
+        .map((fileResult) => fileResult.stixMalwareAnalysis.result)
+        .sort(),
+    ]),
+  ];
+  resultValues.map((resultValue) => {
+    console.log('- ' + resultValue + ' :');
+    console.log(
+      fileResults
+        .filter(
+          (fileResult) => fileResult.stixMalwareAnalysis.result === resultValue,
+        )
+        .map((fileResult) => fileResult.file),
+    );
+  });
+
+  const filesNoDatabaseUpdate = fileResults.filter(
+    (fileResult) => !fileResult.storedInGraphs?.length,
+  );
+  if (filesNoDatabaseUpdate.length) {
+    console.log(
+      '\nFiles for which the malware analysis resource object was not ' +
+        'added to any graph:',
+    );
+    console.dir(filesNoDatabaseUpdate, { depth: null });
+  }
+}
+
+/**
+ * Scans all logical files that do not have a malware analysis yet.
+ *
+ * @async
+ * @function
+ * @param {Date|null} since - Only scan files created at or after this
+ *                            date(time). Null means files of any age.
+ */
+async function scanUnscannedFiles(since = SCAN_UNSCANNED_SINCE) {
+  if (isScanningUnscannedFiles) return;
+  isScanningUnscannedFiles = true;
+  try {
+    console.log(
+      'Looking for files without a malware analysis' +
+        (since ? `, created since ${since.toISOString()}.` : '.'),
+    );
+    const fileResults = [];
+    // A scanned file has a malware analysis, so every batch holds new files.
+    let filesToScan = await getUnscannedFileIRIs(since);
+    while (filesToScan.length) {
+      for (const file of filesToScan) {
+        fileResults.push(await scanAndStoreFile(file));
+      }
+      filesToScan = await getUnscannedFileIRIs(since);
+    }
+
+    if (fileResults.length) {
+      logFileResults(fileResults);
+    } else {
+      console.log('No files without a malware analysis found.');
+    }
+  } finally {
+    isScanningUnscannedFiles = false;
+  }
+}
 
 /**
  * Scans a file for viruses.
@@ -273,6 +349,17 @@ async function scanFile(fileIRI) {
         ret.stixMalwareAnalysis.result = 'benign';
         break;
       case true:
+        if (
+          clamscanResult.viruses.length &&
+          clamscanResult.viruses.every((virus) =>
+            virus.startsWith(CLAMAV_LIMITS_EXCEEDED_PREFIX),
+          )
+        ) {
+          throw new Error(
+            'File exceeds clamd scan limits: ' +
+              JSON.stringify(clamscanResult.viruses),
+          );
+        }
         ret.stixMalwareAnalysis.result = 'malicious';
         ret.stixMalwareAnalysis.resultName = JSON.stringify(
           clamscanResult.viruses,
@@ -300,12 +387,13 @@ async function scanFile(fileIRI) {
 /**
  * Calls the clamscan JS library to scan a file for viruses.
  *
+ * The file content is streamed to clamd, so clamd does not need access to
+ * the file itself.
+ *
  * @async
  * @function
  * @param {String} path - Path of file to scan.
  * @returns {Object} As per clamscan 2.1.2:
- * - `file` (string) The original `filePath` passed into the `isInfected`
- *                   method.
  * - `isInfected` (boolean) **True**: File is infected;
  *                          **False**: File is clean.
  *                          **NULL**: Unable to scan.
@@ -322,37 +410,19 @@ async function clamscanFile(path) {
       socket: '/var/run/clamav/clamd.ctl', // Unix domain socket
       host: false, // Do not connect via TCP interface
       port: false, // Do not connect via TCP interface
+      timeout: CLAMD_TIMEOUT,
       localFallback: false, // Do not use local preferred binary to scan if socket/tcp fails
       active: true,
     },
     preference: 'clamdscan',
   });
-  const result = await scanner.isInfected(path);
+  const result = await scanner.scanStream(createReadStream(path));
+  // clamscan can resolve with an error object if clamd replies with an
+  // error, e.g. when the file exceeds StreamMaxLength.
+  if (result instanceof Error) throw result;
   console.log(result);
   return result;
   // For now, error handling will be the responsibility of the function caller.
-}
-
-/**
- * Gets the physical file IRI associated to a virtual/logical file IRI
- */
-async function getPhysicalFileIRI(logicalFileIRI) {
-  const result = await query(`
-    PREFIX nie: <http://www.semanticdesktop.org/ontologies/2007/01/19/nie#>
-    SELECT ?physicalFile
-    WHERE {
-      GRAPH ?g {
-        ?physicalFile nie:dataSource ${sparqlEscapeUri(logicalFileIRI)} .
-      }
-    }
-  `);
-  if (result.results.bindings.length)
-    // `[0]` is based on the assumption that, even if there are triples
-    // for the logical file IRI in multiple graphs, they will all be
-    // related to the same physical file IRI, so the array will always
-    // only contain 1 physical file IRI.
-    return result.results.bindings[0]['physicalFile'].value;
-  return null;
 }
 
 /**
@@ -366,102 +436,4 @@ async function getPhysicalFileIRI(logicalFileIRI) {
  */
 function filePathFromIRI(physicalFileIRI) {
   return physicalFileIRI.replace(/^share:\/\//, '/share/');
-}
-
-/**
- * Stores the result of a malware-scan in the database.
- *
- * A stix:MalwareAnalysis resource is stored in all graphs containing the
- * supplied file IRI.
- *
- * Notes:
- * - This function does not lookup and flag related file IRIs. If both the
- *   logical/virtual file IRI and physical/stored file IRI need to be flagged,
- *   call this function again for each IRI.
- * - If fileIRI does not exist in any graph in the database, the returned
- *   resource object will not have been inserted anywhere in the database.
- *
- * @param {String} fileIRI - IRI of the file to be flagged.
- * @param {Object} stixMalwareAnalysis - The malware analysis details.
- *        Properties: .analysisStarted: Timestamp of start of analysis.
- *                    .analysisEnded  : Timestamp of end of analysis.
- *                    .result : Usually one of the values from
- *                        STIX 2.1 Malware Result Vocabulary malware-result-ov:
- *                        "malicious", "suspicious", "benign" or "unknown".
- *                        https://docs.oasis-open.org/cti/stix/v2.1/cs01/stix-v2.1-cs01.html#_dtrq0daddkwa
- *                    .resultName : JSON string of array of viruses found.
- * @return {Object} Properties:
- *    .resourceObject: JavaScript object representation of the malware
- *                     analysis resource object.
- *    .databaseResponse: null if not inserted in any graph. Otherwise
- *        .results.bindings[0].['callret-0'].value {String} Textual database
- *            response mentioning the graphs in which the malware analysis
- *            resource object was inserted (may still be 0, check response).
- */
-async function storeMalwareAnalysis(fileIRI, stixMalwareAnalysis) {
-  const ret = {
-    resourceObject: undefined,
-    databaseResponse: undefined,
-  };
-
-  const malwareAnalysisId = uuid();
-  // TODO: Not http://data.gift/id/virus-scanner/analysis/1 ?
-  //       or: http://data.gift/services/id/virus-scanner/analysis/1 ?
-  const malwareAnalysisIri =
-    'http://data.gift/virus-scanner/analysis/id/'.concat(malwareAnalysisId);
-
-  let databaseResponse;
-  try {
-    databaseResponse = await update(`
-      PREFIX stix: <http://docs.oasis-open.org/cti/ns/stix#>
-      PREFIX mu: <http://mu.semte.ch/vocabularies/core/>
-      PREFIX nfo: <http://www.semanticdesktop.org/ontologies/2007/03/22/nfo#>
-      INSERT {
-        GRAPH ?g {
-          ${sparqlEscapeUri(malwareAnalysisIri)}
-            a stix:MalwareAnalysis;
-            mu:uuid ${sparqlEscapeString(malwareAnalysisId)};
-            stix:analysis_started ${sparqlEscapeDateTime(
-              stixMalwareAnalysis.analysisStarted,
-            )};
-            stix:analysis_ended ${sparqlEscapeDateTime(
-              stixMalwareAnalysis.analysisEnded,
-            )};
-            stix:result ${sparqlEscapeString(stixMalwareAnalysis.result)};
-            stix:sample_ref ${sparqlEscapeUri(fileIRI)} .
-        }
-      }
-      WHERE {
-        GRAPH ?graph {
-          ${sparqlEscapeUri(fileIRI)} a nfo:FileDataObject .
-        }
-        BIND(?graph AS ?g)
-      }
-    `);
-  } catch (e) {
-    console.log(
-      `Failed to store malware analysis of <${fileIRI}> in triplestore: \n ${e}`,
-    );
-    throw e;
-  }
-
-  ret.resourceObject = {
-    data: {
-      type: 'malware-analyses',
-      id: malwareAnalysisId,
-      attributes: {
-        // TODO: Ok to include uri? Not a property in database, but
-        //       mu-cl-resource include-uri also adds it as an attribute.
-        uri: malwareAnalysisIri,
-        'analysis-started': stixMalwareAnalysis.analysisStarted,
-        'analysis-ended': stixMalwareAnalysis.analysisEnded,
-        result: stixMalwareAnalysis.result,
-        'sample-ref': fileIRI,
-      },
-    },
-    // TODO: links.self
-  };
-  ret.databaseResponse = databaseResponse;
-  console.log(ret);
-  return ret;
 }

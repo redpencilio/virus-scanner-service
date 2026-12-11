@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@lblod/mu-auth-sudo": "^1.0.0-beta.4",
-    "clamscan": "^2.1.2",
+    "clamscan": "^2.4.0",
     "rdflib": "^2.2.32"
   }
 }
